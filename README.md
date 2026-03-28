@@ -1,16 +1,18 @@
 # pi-tool-search-extension
 
-Semantic tool and skill discovery for pi.
+BM25-driven tool and skill discovery for pi.
 
-This package adds a `tool_search` tool that indexes active tools, deferred tools, and local skills, then ranks them by semantic and lexical similarity.
+This package adds a `tool_search` tool that indexes active tools, deferred tools, and local skills, then ranks them with a local BM25 index plus light namespace and keyword boosts.
 
 ## Features
 
-- Semantic search across tools and skills
+- BM25 ranking across tools and skills
+- Built-in multilingual agent-workflow lexicon with weighted alias/synonym/related-term expansion
 - Strong-skill hints that tell the agent to read `SKILL.md`
 - Deferred-tool loading when a match is found
 - English-only query normalization with keyword hints for non-English requests
 - Better namespace matching for direct queries like `pdf`
+- No embedding model download or transformer runtime required
 
 ## Install
 

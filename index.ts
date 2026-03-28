@@ -4,7 +4,6 @@ import { readdir, readFile } from "node:fs/promises";
 
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
-import { pipeline } from "@xenova/transformers";
 
 type SearchKind = "tool" | "skill";
 type SearchScope = "active" | "deferred" | "skill";
@@ -35,37 +34,238 @@ type DeferredToolSpec = {
 };
 
 type IndexedEntry = SearchableEntry & {
-  vector: number[];
+  tokens: string[];
+  termFrequency: Record<string, number>;
+  documentLength: number;
 };
 
-type FeatureExtractor = (input: string | string[], options?: Record<string, unknown>) => Promise<unknown>;
+type LexiconEntry = {
+  aliases?: string[];
+  synonyms?: string[];
+  related?: string[];
+};
+
+type WeightedTerm = {
+  source: "original" | "alias" | "synonym" | "related" | "namespace" | "hint";
+  term: string;
+  weight: number;
+};
 
 const EXTENSION_ID = "tool-search";
-const DEFAULT_MODEL = process.env.PI_TOOL_SEARCH_MODEL ?? "Xenova/all-MiniLM-L6-v2";
 const DEFAULT_SKILL_ROOTS = [join(homedir(), ".agents", "skills"), join(homedir(), ".pi", "agent", "git")];
+const BM25_K1 = 1.5;
+const BM25_B = 0.75;
 const SEARCH_PARAMS = Type.Object({
   goal: Type.String({
     description: "Task or capability to find relevant tools and skills for. Use concise English search terms only; non-English input is converted to English hints before search when possible.",
   }),
   namespace: Type.Optional(Type.String({ description: "Optional namespace hint such as crm, code, pdf, browser" })),
   limit: Type.Optional(Type.Number({ description: "Maximum number of matches to return", default: 5 })),
-  minScore: Type.Optional(Type.Number({ description: "Optional cosine score threshold between 0 and 1" })),
+  minScore: Type.Optional(Type.Number({ description: "Optional normalized BM25 score threshold between 0 and 1" })),
   loadTools: Type.Optional(Type.Boolean({ description: "Whether deferred tool matches should be registered into the current session", default: true })),
   kinds: Type.Optional(Type.Array(Type.String({ description: "tool or skill" }), { description: "Restrict search to specific object kinds" })),
 });
 
-const FALLBACK_SYNONYMS: Record<string, string[]> = {
-  search: ["find", "lookup", "discover", "检索", "查找", "搜索"],
-  code: ["repo", "source", "代码", "代码库"],
-  browser: ["web", "page", "site", "网站", "网页", "浏览器"],
-  pdf: ["document", "paper", "文件", "文档", "pdf文件", "pdf文档"],
-  image: ["vision", "图片", "图像"],
-  shell: ["bash", "terminal", "命令行", "终端"],
-  citation: ["bibtex", "doi", "引用", "参考文献"],
-  math: ["wolfram", "equation", "数学", "计算"],
+const IT_LEXICON: Record<string, LexiconEntry> = {
+  search: {
+    aliases: ["查找", "搜索", "检索"],
+    synonyms: ["find", "lookup", "discover"],
+    related: ["match", "catalog", "index"],
+  },
+  code: {
+    aliases: ["代码", "源码", "代码库", "仓库"],
+    synonyms: ["repo", "repository", "source"],
+    related: ["grep", "symbol", "definition", "references"],
+  },
+  browser: {
+    aliases: ["浏览器", "网页", "网站"],
+    synonyms: ["web", "page", "site", "automation"],
+    related: ["click", "fill", "form", "screenshot", "scrape", "login", "snapshot", "tab", "wait", "pdf"],
+  },
+  pdf: {
+    aliases: ["pdf文件", "pdf文档", "文档", "文件"],
+    synonyms: ["document", "portable", "paper"],
+    related: ["ocr", "extract", "merge", "split", "table", "watermark", "scan", "form"],
+  },
+  image: {
+    aliases: ["图片", "图像"],
+    synonyms: ["vision", "photo", "picture"],
+    related: ["ocr", "segment", "detect"],
+  },
+  shell: {
+    aliases: ["命令行", "终端"],
+    synonyms: ["bash", "terminal", "cli"],
+    related: ["script", "command", "stdout"],
+  },
+  citation: {
+    aliases: ["引用", "参考文献"],
+    synonyms: ["bibtex", "doi", "reference", "cite"],
+    related: ["paper", "arxiv", "isbn", "pmid", "pmcid"],
+  },
+  math: {
+    aliases: ["数学", "计算"],
+    synonyms: ["wolfram", "equation", "formula"],
+    related: ["integral", "derivative", "solve"],
+  },
+  patch: {
+    aliases: ["补丁", "打补丁"],
+    synonyms: ["patch", "diff"],
+    related: ["apply", "edit", "change"],
+  },
+  git: {
+    aliases: ["提交", "分支", "版本库"],
+    synonyms: ["git", "commit", "branch", "checkout"],
+    related: ["rebase", "status", "tag", "log"],
+  },
+  process: {
+    aliases: ["进程", "后台任务"],
+    synonyms: ["process", "job", "daemon"],
+    related: ["logs", "stdout", "stderr", "restart"],
+  },
+  lsp: {
+    aliases: ["语言服务", "代码诊断"],
+    synonyms: ["lsp", "language", "server"],
+    related: ["hover", "definition", "references", "rename", "diagnostics"],
+  },
+  webfetch: {
+    aliases: ["抓网页", "抓文档", "网页抓取"],
+    synonyms: ["fetch", "crawl", "scrape"],
+    related: ["markdown", "docs", "recursive", "url"],
+  },
+  test: {
+    aliases: ["测试", "验证"],
+    synonyms: ["test", "spec", "check"],
+    related: ["assert", "smoke", "compile", "build"],
+  },
+  http: {
+    aliases: ["网络请求", "网页请求", "抓接口"],
+    synonyms: ["http", "https", "fetch", "curl"],
+    related: ["headers", "cookie", "post", "get", "status"],
+  },
+  debug: {
+    aliases: ["调试", "排错", "排查"],
+    synonyms: ["debug", "troubleshoot", "diagnose"],
+    related: ["logs", "trace", "stack", "error", "inspect", "refs", "snapshot", "profile"],
+  },
+  logs: {
+    aliases: ["日志", "报错日志", "运行日志"],
+    synonyms: ["log", "logs", "logging"],
+    related: ["stderr", "stdout", "tail", "trace", "monitor"],
+  },
+  build: {
+    aliases: ["构建", "打包", "编译"],
+    synonyms: ["build", "bundle", "compile"],
+    related: ["webpack", "vite", "tsc", "rollup", "artifact"],
+  },
+  deploy: {
+    aliases: ["部署", "发布", "上线"],
+    synonyms: ["deploy", "release", "ship"],
+    related: ["ci", "cd", "pipeline", "production", "staging"],
+  },
+  package: {
+    aliases: ["包管理", "依赖", "安装包"],
+    synonyms: ["package", "dependency", "module"],
+    related: ["npm", "pnpm", "yarn", "pip", "version"],
+  },
+  filesystem: {
+    aliases: ["文件系统", "目录", "文件夹", "本地文件"],
+    synonyms: ["filesystem", "file", "folder", "path"],
+    related: ["read", "write", "copy", "move", "glob"],
+  },
+  config: {
+    aliases: ["配置", "配置文件", "参数配置"],
+    synonyms: ["config", "configuration", "settings"],
+    related: ["json", "yaml", "toml", "env", "option"],
+  },
+  performance: {
+    aliases: ["性能", "性能优化", "提速"],
+    synonyms: ["performance", "optimize", "profiling"],
+    related: ["latency", "throughput", "benchmark", "memory", "cpu"],
+  },
+  agent: {
+    aliases: ["智能体", "代理", "代理执行", "多步任务"],
+    synonyms: ["agent", "assistant", "runtime"],
+    related: ["tool", "skill", "workflow", "planner", "autonomy", "memory"],
+  },
+  openclaw: {
+    aliases: ["openclaw", "open claw", "openclaw agent"],
+    synonyms: ["local first", "browser agent", "personal assistant"],
+    related: ["workspace", "runtime", "skill", "tool", "chrome", "chromium"],
+  },
+  benchmark: {
+    aliases: ["基准", "基准测试", "评测", "跑分"],
+    synonyms: ["benchmark", "evaluation", "eval"],
+    related: ["agentbench", "score", "trace", "metric", "task", "dataset", "trace jsonl", "results", "leaderboard", "millisecond", "timing", "tool call"],
+  },
+  workflow: {
+    aliases: ["工作流", "流程自动化", "多步骤流程"],
+    synonyms: ["workflow", "pipeline", "orchestration"],
+    related: ["multi step", "sequence", "plan", "automation", "handoff", "error handling", "tool efficiency", "steering"],
+  },
+  memory: {
+    aliases: ["记忆", "上下文记忆", "长期记忆"],
+    synonyms: ["memory", "context", "state"],
+    related: ["history", "session", "recall", "checkpoint", "cache", "save", "load", "session management"],
+  },
+  research: {
+    aliases: ["调研", "研究", "资料搜集"],
+    synonyms: ["research", "investigation", "discovery"],
+    related: ["search", "browse", "summarize", "compare", "sources"],
+  },
+  analysis: {
+    aliases: ["分析", "数据分析", "结果分析"],
+    synonyms: ["analysis", "analytics", "inspection"],
+    related: ["dataset", "csv", "table", "report", "summarize"],
+  },
+  tab: {
+    aliases: ["标签页", "页签", "浏览器标签"],
+    synonyms: ["tab", "tabs"],
+    related: ["switch", "focus", "window", "browser", "multi browser"],
+  },
+  navigation: {
+    aliases: ["导航", "跳转页面", "打开网页"],
+    synonyms: ["navigate", "navigation", "open"],
+    related: ["url", "visit", "redirect", "back", "forward", "control api", "browserless", "chrome extension relay"],
+  },
+  screenshot: {
+    aliases: ["截图", "屏幕截图", "页面截图"],
+    synonyms: ["screenshot", "snapshot", "capture"],
+    related: ["screen", "pdf", "image", "page", "browser", "full page", "export"],
+  },
+  snapshot: {
+    aliases: ["页面快照", "快照", "页面引用"],
+    synonyms: ["snapshot", "snapshots", "refs"],
+    related: ["element refs", "reference", "selector", "browser", "debug"],
+  },
+  wait: {
+    aliases: ["等待", "等待加载", "等待元素"],
+    synonyms: ["wait", "pause", "poll"],
+    related: ["networkidle", "ready", "timeout", "load", "wait power ups"],
+  },
+  profile: {
+    aliases: ["浏览器配置", "隔离配置", "会话配置"],
+    synonyms: ["profile", "profiles"],
+    related: ["sandboxed sessions", "chrome", "chromium", "brave", "isolation"],
+  },
+  profiler: {
+    aliases: ["性能剖析", "性能跟踪", "性能分析器"],
+    synonyms: ["profiler", "profiling", "trace"],
+    related: ["trace json", "trace jsonl", "chrome trace", "perfetto", "timing"],
+  },
+  workspace: {
+    aliases: ["工作区", "代理工作区", "项目空间"],
+    synonyms: ["workspace", "runtime", "environment"],
+    related: ["bootstrap", "injected files", "built in tools", "skills", "sessions"],
+  },
+  plugin: {
+    aliases: ["插件", "插件市场", "安装插件"],
+    synonyms: ["plugin", "marketplace", "extension"],
+    related: ["install", "submit", "configure", "results json", "agentbench"],
+  },
 };
 
 const ENGLISH_QUERY_HINTS: Array<{ english: string; patterns: RegExp[] }> = [
+  { english: "openclaw agent browser workflow benchmark", patterns: [/openclaw/u, /智能体/u, /代理/u, /工作流/u, /基准/u, /评测/u] },
   { english: "browser automation", patterns: [/浏览器/u, /网页/u, /网站/u, /表单/u, /截图/u, /抓取/u] },
   { english: "pdf document processing", patterns: [/pdf/u, /文档/u, /文件/u, /表格/u, /水印/u, /扫描/u, /ocr/u] },
   { english: "code search", patterns: [/代码/u, /仓库/u, /repo/u, /源码/u, /检索/u] },
@@ -102,7 +302,7 @@ function overlapScore(a: string[], b: string[]): number {
 
 function keywordScore(entry: SearchableEntry, goal: string, namespace?: string): number {
   const goalText = normalizeText(goal);
-  const goalTokens = expandTokens(tokenize(goalText));
+  const goalTokens = uniqueWeightedTerms(buildWeightedTerms(goalText, namespace)).map((term) => term.term);
   let score = 0;
 
   if (namespace && entry.namespace && normalizeText(entry.namespace) === normalizeText(namespace)) score += 8;
@@ -118,17 +318,61 @@ function keywordScore(entry: SearchableEntry, goal: string, namespace?: string):
   return score;
 }
 
-function expandTokens(tokens: string[]): string[] {
-  const out = new Set(tokens);
-  for (const token of tokens) {
-    for (const [canonical, group] of Object.entries(FALLBACK_SYNONYMS)) {
-      if (token === canonical || group.includes(token)) {
-        out.add(canonical);
-        for (const synonym of group) out.add(synonym);
-      }
+function canonicalTermsFor(token: string): string[] {
+  const normalized = normalizeText(token);
+  if (!normalized) return [];
+
+  const matches = new Set<string>();
+  for (const [canonical, entry] of Object.entries(IT_LEXICON)) {
+    const groups = [canonical, ...(entry.aliases ?? []), ...(entry.synonyms ?? []), ...(entry.related ?? [])];
+    if (groups.some((candidate) => normalizeText(candidate) === normalized)) {
+      matches.add(canonical);
     }
   }
-  return [...out];
+  return [...matches];
+}
+
+function pushWeightedTerms(out: WeightedTerm[], terms: string[], weight: number, source: WeightedTerm["source"]) {
+  for (const rawTerm of terms) {
+    for (const term of tokenize(rawTerm)) {
+      out.push({ term, weight, source });
+    }
+  }
+}
+
+function uniqueWeightedTerms(terms: WeightedTerm[]): WeightedTerm[] {
+  const merged = new Map<string, WeightedTerm>();
+  for (const item of terms) {
+    const current = merged.get(item.term);
+    if (!current || item.weight > current.weight) merged.set(item.term, item);
+  }
+  return [...merged.values()];
+}
+
+function buildWeightedTerms(text: string, namespace?: string): WeightedTerm[] {
+  const weighted: WeightedTerm[] = [];
+  const originals = tokenize(text);
+  pushWeightedTerms(weighted, originals, 1, "original");
+
+  for (const token of originals) {
+    for (const canonical of canonicalTermsFor(token)) {
+      pushWeightedTerms(weighted, [canonical], 0.9, "alias");
+      const entry = IT_LEXICON[canonical];
+      if (!entry) continue;
+      pushWeightedTerms(weighted, entry.aliases ?? [], 0.8, "alias");
+      pushWeightedTerms(weighted, entry.synonyms ?? [], 0.55, "synonym");
+      pushWeightedTerms(weighted, entry.related ?? [], 0.25, "related");
+    }
+  }
+
+  if (namespace) {
+    pushWeightedTerms(weighted, [namespace], 0.9, "namespace");
+    for (const canonical of canonicalTermsFor(namespace)) {
+      pushWeightedTerms(weighted, [canonical], 0.9, "namespace");
+    }
+  }
+
+  return uniqueWeightedTerms(weighted);
 }
 
 function buildEnglishSearchGoal(goal: string, namespace?: string): string {
@@ -141,7 +385,8 @@ function buildEnglishSearchGoal(goal: string, namespace?: string): string {
     if (normalized) englishHints.add(normalized);
   }
 
-  for (const [canonical, group] of Object.entries(FALLBACK_SYNONYMS)) {
+  for (const [canonical, entry] of Object.entries(IT_LEXICON)) {
+    const group = [...(entry.aliases ?? []), ...(entry.synonyms ?? []), ...(entry.related ?? [])];
     if (
       normalizedGoal.includes(canonical) ||
       group.some((synonym) => normalizedGoal.includes(normalizeText(synonym))) ||
@@ -213,20 +458,70 @@ function matchesNamespace(entry: SearchableEntry, namespace?: string): boolean {
   return haystacks.some((value) => value === target || value.includes(target));
 }
 
-function cosineSimilarity(a: number[], b: number[]): number {
-  let dot = 0;
-  let normA = 0;
-  let normB = 0;
-  const length = Math.min(a.length, b.length);
+function buildTermFrequency(tokens: string[]): Record<string, number> {
+  const frequency: Record<string, number> = {};
+  for (const token of tokens) {
+    frequency[token] = (frequency[token] ?? 0) + 1;
+  }
+  return frequency;
+}
 
-  for (let i = 0; i < length; i += 1) {
-    dot += a[i] * b[i];
-    normA += a[i] * a[i];
-    normB += b[i] * b[i];
+function tokenizeDocument(entry: SearchableEntry): string[] {
+  return uniqueWeightedTerms(buildWeightedTerms([
+    entry.name,
+    entry.title,
+    entry.description,
+    entry.namespace ?? "",
+    entry.path ?? "",
+    entry.keywords.join(" "),
+    entry.examples.join(" "),
+  ].join(" "))).map((term) => term.term);
+}
+
+function buildQueryTerms(goal: string, namespace?: string): WeightedTerm[] {
+  const hintedGoal = buildEnglishSearchGoal(goal, namespace);
+  const queryTerms = buildWeightedTerms([goal, hintedGoal].join(" "), namespace);
+  for (const hint of tokenize(hintedGoal)) {
+    queryTerms.push({ term: hint, weight: 0.7, source: "hint" });
+  }
+  return uniqueWeightedTerms(queryTerms);
+}
+
+function computeDocumentFrequency(entries: IndexedEntry[]): Record<string, number> {
+  const documentFrequency: Record<string, number> = {};
+  for (const entry of entries) {
+    for (const token of new Set(entry.tokens)) {
+      documentFrequency[token] = (documentFrequency[token] ?? 0) + 1;
+    }
+  }
+  return documentFrequency;
+}
+
+function inverseDocumentFrequency(term: string, documentCount: number, documentFrequency: Record<string, number>): number {
+  const matches = documentFrequency[term] ?? 0;
+  return Math.log(1 + (documentCount - matches + 0.5) / (matches + 0.5));
+}
+
+function bm25Score(
+  entry: IndexedEntry,
+  queryTerms: WeightedTerm[],
+  documentCount: number,
+  averageDocumentLength: number,
+  documentFrequency: Record<string, number>,
+): number {
+  if (queryTerms.length === 0 || entry.documentLength === 0 || documentCount === 0) return 0;
+
+  let score = 0;
+  const normalizer = BM25_K1 * (1 - BM25_B + BM25_B * (entry.documentLength / Math.max(averageDocumentLength, 1)));
+
+  for (const queryTerm of queryTerms) {
+    const termFrequency = entry.termFrequency[queryTerm.term] ?? 0;
+    if (termFrequency === 0) continue;
+    const idf = inverseDocumentFrequency(queryTerm.term, documentCount, documentFrequency);
+    score += queryTerm.weight * idf * ((termFrequency * (BM25_K1 + 1)) / (termFrequency + normalizer));
   }
 
-  if (!normA || !normB) return 0;
-  return dot / (Math.sqrt(normA) * Math.sqrt(normB));
+  return score;
 }
 
 function parseFrontmatter(markdown: string): Record<string, string> {
@@ -483,14 +778,14 @@ function createDeferredToolRegistry(deps: {
     {
       name: "refresh_tool_search_index",
       label: "Refresh Tool Search Index",
-      description: "Rebuild the semantic index for tools and skills.",
+      description: "Rebuild the BM25 index for tools and skills.",
       namespace: "meta",
       keywords: ["refresh", "reindex", "index", "重建索引"],
       examples: ["Refresh the search index after adding tools."],
       factory: () => ({
         name: "refresh_tool_search_index",
         label: "Refresh Tool Search Index",
-        description: "Rebuild the semantic index used by tool_search.",
+        description: "Rebuild the BM25 index used by tool_search.",
         parameters: Type.Object({}),
         async execute() {
           await deps.rebuildIndex();
@@ -544,68 +839,13 @@ function createActiveToolEntries(pi: ExtensionAPI): SearchableEntry[] {
   });
 }
 
-async function encodeMany(model: FeatureExtractor, documents: string[]): Promise<number[][]> {
-  if (documents.length === 0) return [];
-  const encoded = await model(documents, { pooling: "mean", normalize: true });
-  return tensorToMatrix(encoded, documents.length);
-}
-
-async function encodeOne(model: FeatureExtractor, document: string): Promise<number[]> {
-  const encoded = await model(document, { pooling: "mean", normalize: true });
-  const rows = tensorToMatrix(encoded, 1);
-  return rows[0] ?? [];
-}
-
-function tensorToMatrix(tensor: unknown, rowsHint: number): number[][] {
-  if (!tensor) return [];
-
-  const asAny = tensor as {
-    data?: Float32Array | number[];
-    dims?: number[];
-    tolist?: () => unknown;
-  };
-
-  if (typeof asAny.tolist === "function") {
-    const list = asAny.tolist();
-    if (Array.isArray(list) && Array.isArray(list[0])) {
-      return (list as unknown[][]).map((row) => row.map((value) => Number(value)));
-    }
-    if (Array.isArray(list)) {
-      return [list.map((value) => Number(value))];
-    }
-  }
-
-  const data = asAny.data ? Array.from(asAny.data as ArrayLike<number>).map(Number) : [];
-  const dims = asAny.dims ?? [];
-
-  if (dims.length === 2 && dims[0] > 0 && dims[1] > 0) {
-    const [rowCount, width] = dims;
-    const matrix: number[][] = [];
-    for (let row = 0; row < rowCount; row += 1) {
-      matrix.push(data.slice(row * width, (row + 1) * width));
-    }
-    return matrix;
-  }
-
-  if (rowsHint > 1 && data.length > 0) {
-    const width = Math.floor(data.length / rowsHint);
-    if (width > 0) {
-      const matrix: number[][] = [];
-      for (let row = 0; row < rowsHint; row += 1) {
-        matrix.push(data.slice(row * width, (row + 1) * width));
-      }
-      return matrix;
-    }
-  }
-
-  return data.length ? [data] : [];
-}
-
 export default function toolSearchExtension(pi: ExtensionAPI) {
   const loadedDeferredTools = new Set<string>();
-  let modelPromise: Promise<FeatureExtractor> | null = null;
   let indexPromise: Promise<void> | null = null;
   let indexedEntries: IndexedEntry[] = [];
+  let documentCount = 0;
+  let averageDocumentLength = 0;
+  let documentFrequency: Record<string, number> = {};
 
   const deferredTools = createDeferredToolRegistry({
     getIndexedEntries: () => indexedEntries,
@@ -614,23 +854,27 @@ export default function toolSearchExtension(pi: ExtensionAPI) {
     },
   });
 
-  async function getModel() {
-    if (!modelPromise) {
-      modelPromise = pipeline("feature-extraction", DEFAULT_MODEL) as Promise<FeatureExtractor>;
-    }
-    return modelPromise;
-  }
-
   async function rebuildIndex() {
-    const model = await getModel();
     const entries = [
       ...createActiveToolEntries(pi),
       ...createDeferredEntries(deferredTools),
       ...(await discoverSkills()),
     ];
     const uniqueEntries = Array.from(new Map(entries.map((entry) => [entry.id, entry])).values());
-    const vectors = await encodeMany(model, uniqueEntries.map((entry) => entry.document));
-    indexedEntries = uniqueEntries.map((entry, index) => ({ ...entry, vector: vectors[index] ?? [] }));
+    indexedEntries = uniqueEntries.map((entry) => {
+      const tokens = tokenizeDocument(entry);
+      return {
+        ...entry,
+        tokens,
+        termFrequency: buildTermFrequency(tokens),
+        documentLength: tokens.length,
+      };
+    });
+    documentCount = indexedEntries.length;
+    averageDocumentLength = documentCount === 0
+      ? 0
+      : indexedEntries.reduce((total, entry) => total + entry.documentLength, 0) / documentCount;
+    documentFrequency = computeDocumentFrequency(indexedEntries);
   }
 
   async function ensureIndex() {
@@ -653,7 +897,7 @@ export default function toolSearchExtension(pi: ExtensionAPI) {
   function queueSkillHint(goal: string, skillMatches: Array<{ entry: IndexedEntry; score: number }>) {
     if (skillMatches.length === 0) return;
     const top = skillMatches[0];
-    if (top.score < 0.58) return;
+    if (top.score < 0.45) return;
 
     const references = skillMatches
       .slice(0, 3)
@@ -684,7 +928,7 @@ export default function toolSearchExtension(pi: ExtensionAPI) {
   });
 
   pi.registerCommand("tool-search-reindex", {
-    description: "Rebuild the semantic index for tool_search",
+    description: "Rebuild the BM25 index for tool_search",
     handler: async (_args: string, ctx: any) => {
       await rebuildIndex();
       ctx.ui.notify(`Reindexed ${indexedEntries.length} tools and skills`, "success");
@@ -695,7 +939,7 @@ export default function toolSearchExtension(pi: ExtensionAPI) {
     name: "tool_search",
     label: "Tool Search",
     description: "Search across tools and skills, then load matching deferred tools into the current session.",
-    promptSnippet: "Searches indexed tools and skills by semantic similarity and can load deferred tools",
+    promptSnippet: "Searches indexed tools and skills with BM25 ranking and can load deferred tools",
     promptGuidelines: [
       "Use this tool when the task may need a specialized tool or skill that is not obviously available.",
       "Write the goal as short English capability keywords only; if the user speaks another language, translate their intent into English before searching.",
@@ -705,9 +949,8 @@ export default function toolSearchExtension(pi: ExtensionAPI) {
     parameters: SEARCH_PARAMS,
     async execute(_toolCallId: string, params: any, _signal: AbortSignal | undefined, _onUpdate: unknown, ctx: any) {
       await ensureIndex();
-      const model = await getModel();
       const limit = Math.max(1, Math.min(Math.floor(params.limit ?? 5), 10));
-      const minScore = typeof params.minScore === "number" ? params.minScore : 0.42;
+      const minScore = typeof params.minScore === "number" ? params.minScore : 0.18;
       const loadTools = params.loadTools ?? true;
       const wantedKinds = new Set(
         (params.kinds ?? ["tool", "skill"])
@@ -716,17 +959,29 @@ export default function toolSearchExtension(pi: ExtensionAPI) {
       );
       const goal = params.goal.trim();
       const searchGoal = buildEnglishSearchGoal(goal, params.namespace);
-      const queryVector = await encodeOne(model, searchGoal);
+      const queryTerms = buildQueryTerms(goal, params.namespace);
+      const expandedTerms = queryTerms.map((term) => ({
+        term: term.term,
+        weight: Number(term.weight.toFixed(2)),
+        source: term.source,
+      }));
 
-      const ranked = indexedEntries
+      const scored = indexedEntries
         .filter((entry) => wantedKinds.size === 0 || wantedKinds.has(entry.kind))
         .filter((entry) => matchesNamespace(entry, params.namespace))
         .map((entry) => {
-          const semantic = cosineSimilarity(queryVector, entry.vector);
-          const lexical = keywordScore(entry, searchGoal, params.namespace);
-          const lexicalNormalized = Math.min(1, lexical / 12);
-          const score = semantic * 0.85 + lexicalNormalized * 0.15;
-          return { entry, semantic, lexical, score };
+          const bm25 = bm25Score(entry, queryTerms, documentCount, averageDocumentLength, documentFrequency);
+          const lexicalBoost = keywordScore(entry, searchGoal, params.namespace);
+          return { entry, bm25, lexicalBoost };
+        });
+
+      const maxBm25 = scored.reduce((best, item) => Math.max(best, item.bm25), 0);
+      const ranked = scored
+        .map((item) => {
+          const bm25Normalized = maxBm25 > 0 ? item.bm25 / maxBm25 : 0;
+          const lexicalNormalized = Math.min(1, item.lexicalBoost / 12);
+          const score = bm25Normalized * 0.9 + lexicalNormalized * 0.1;
+          return { ...item, bm25Normalized, lexicalNormalized, score };
         })
         .filter((item) => item.score >= minScore)
         .sort((a, b) => b.score - a.score)
@@ -755,14 +1010,15 @@ export default function toolSearchExtension(pi: ExtensionAPI) {
         description: match.entry.description,
         path: match.entry.path,
         score: Number(match.score.toFixed(6)),
-        semantic: Number(match.semantic.toFixed(6)),
-        lexical: match.lexical,
+        bm25: Number(match.bm25.toFixed(6)),
+        bm25Normalized: Number(match.bm25Normalized.toFixed(6)),
+        lexicalBoost: match.lexicalBoost,
       }));
 
       if (ranked.length === 0) {
         return {
           content: [{ type: "text", text: `No matching tools or skills found for: ${goal}` }],
-          details: { goal, searchGoal, loaded, matches: matchDetails, model: DEFAULT_MODEL, cwd: resolve(ctx.cwd) },
+          details: { goal, searchGoal, queryTerms: queryTerms.map((term) => term.term), expandedTerms, loaded, matches: matchDetails, engine: "bm25", cwd: resolve(ctx.cwd) },
         };
       }
 
@@ -777,9 +1033,11 @@ export default function toolSearchExtension(pi: ExtensionAPI) {
         details: {
           goal,
           searchGoal,
+          queryTerms: queryTerms.map((term) => term.term),
+          expandedTerms,
           loaded,
           matches: matchDetails,
-          model: DEFAULT_MODEL,
+          engine: "bm25",
           cwd: resolve(ctx.cwd),
         },
       };
